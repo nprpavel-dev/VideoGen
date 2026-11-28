@@ -2,6 +2,15 @@ package com.videogen.app
 
 import android.Manifest
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -10,19 +19,15 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
@@ -30,15 +35,14 @@ import coil.compose.AsyncImage
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import java.io.File
+import java.nio.ByteBuffer
 
 data class MediaItem(
     val id: Long,
     val uri: Uri,
     val displayName: String,
     val mimeType: String
-) {
-    val isVideo: Boolean get() = mimeType.startsWith("video/")
-}
+)
 
 object GalleryHelper {
     fun getImages(context: Context, limit: Int = 100): List<MediaItem> {
@@ -79,31 +83,97 @@ object VideoGenerator {
         durationPerImage: Int = 3,
         outputPath: String
     ): Boolean {
-        val tempDir = File(context.cacheDir, "videogen_temp")
-        if (tempDir.exists()) tempDir.deleteRecursively()
-        tempDir.mkdirs()
+        return try {
+            val width = 1080
+            val height = 1920
+            val fps = 30
+            val frameCount = imageUris.size * durationPerImage * fps
 
-        imageUris.forEachIndexed { index, uri ->
-            try {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    File(tempDir, "img${String.format("%03d", index + 1)}.jpg")
-                        .outputStream().use { output -> input.copyTo(output) }
+            val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 4000000)
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = encoder.createInputSurface()
+            encoder.start()
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var trackIndex = -1
+            var presentationTimeUs = 0L
+            val frameDurationUs = 1000000L / fps
+
+            val paint = Paint()
+            paint.color = Color.BLACK
+            paint.style = Paint.Style.FILL
+
+            for (imageUri in imageUris) {
+                val bitmap = BitmapFactory.decodeStream(
+                    context.contentResolver.openInputStream(imageUri)
+                ) ?: continue
+
+                val scaledBitmap = Bitmap.createScaledBitmap(bitmap, width, height, true)
+
+                for (frame in 0 until durationPerImage * fps) {
+                    val canvas = surface.lockCanvas(null)
+                    canvas?.drawColor(Color.BLACK)
+                    canvas?.drawBitmap(scaledBitmap, 0f, 0f, null)
+                    surface.unlockCanvasAndPost(canvas)
+
+                    val inputBufferIndex = encoder.dequeueInputBuffer(10000)
+                    if (inputBufferIndex >= 0) {
+                        encoder.queueInputBuffer(
+                            inputBufferIndex, 0, 0, presentationTimeUs, 0
+                        )
+                    }
+
+                    var outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
+                    while (outputBufferIndex >= 0) {
+                        val outputBuffer = encoder.getOutputBuffer(outputBufferIndex)
+                        if (outputBuffer != null && bufferInfo.size > 0) {
+                            if (trackIndex == -1) {
+                                trackIndex = muxer.addTrack(encoder.outputFormat)
+                                muxer.start()
+                            }
+                            bufferInfo.presentationTimeUs = presentationTimeUs
+                            muxer.writeSampleData(trackIndex, outputBuffer, bufferInfo)
+                        }
+                        encoder.releaseOutputBuffer(outputBufferIndex, false)
+                        outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
+                    }
+
+                    presentationTimeUs += frameDurationUs
                 }
-            } catch (e: Exception) { e.printStackTrace() }
+
+                scaledBitmap.recycle()
+            }
+
+            val inputBufferIndex = encoder.dequeueInputBuffer(10000)
+            if (inputBufferIndex >= 0) {
+                encoder.queueInputBuffer(inputBufferIndex, 0, 0, presentationTimeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            }
+
+            var outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
+            while (outputBufferIndex >= 0) {
+                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                encoder.releaseOutputBuffer(outputBufferIndex, false)
+                outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
+            }
+
+            encoder.stop()
+            encoder.release()
+            surface.release()
+            muxer.stop()
+            muxer.release()
+
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
         }
-
-        val inputPattern = File(tempDir, "img%03d.jpg").absolutePath
-        val fps = String.format("%.4f", 1.0 / durationPerImage)
-
-        val command = "-framerate $fps -i \"$inputPattern\" " +
-            "-c:v libx264 -pix_fmt yuv420p " +
-            "-vf \"scale=1080:1920:force_original_aspect_ratio=decrease," +
-            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black\" " +
-            "-y \"$outputPath\""
-
-        val session = com.arthenica.ffmpegkit.FFmpegKit.execute(command)
-        tempDir.deleteRecursively()
-        return com.arthenica.ffmpegkit.ReturnCode.isSuccess(session.returnCode)
     }
 }
 
