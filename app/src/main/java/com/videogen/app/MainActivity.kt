@@ -83,7 +83,6 @@ object VideoGenerator {
             val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
 
-            // Выбираем поддерживаемый формат цвета
             val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val caps = encoder.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
             var colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
@@ -282,7 +281,11 @@ fun AppContent(context: Context) {
                 Text("⏳ Генерация...", Modifier.padding(8.dp))
             }
             if (!ps.allPermissionsGranted) {
-                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
                     Text("📸 Нужен доступ к фото", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
                     Button(onClick = { ps.launchMultiplePermissionRequest() }) { Text("Разрешить доступ") }
@@ -294,14 +297,22 @@ fun AppContent(context: Context) {
                     }) { Text("Открыть настройки") }
                 }
             } else if (images.isEmpty()) {
-                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
                     Text("😕 Фото не найдены", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
                     Button(onClick = { images = GalleryHelper.getImages(context, 200) }) { Text("Обновить") }
                 }
             } else {
                 Text("Выбрано: ${selectedItems.size}", Modifier.padding(8.dp))
-                LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(), contentPadding = PaddingValues(4.dp)) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(4.dp)
+                ) {
                     items(images) { item ->
                         Card(
                             modifier = Modifier.padding(4.dp),
