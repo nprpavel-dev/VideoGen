@@ -87,25 +87,25 @@ object VideoGenerator {
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
             enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            enc.start()
+            enc!!.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            enc!!.start()
 
             val info = MediaCodec.BufferInfo()
             var track = -1; var started = false; var pts = 0L
 
             fun drain(eos: Boolean) {
                 while (true) {
-                    val idx = enc.dequeueOutputBuffer(info, if (eos) 10_000 else 0)
+                    val idx = enc!!.dequeueOutputBuffer(info, if (eos) 10_000 else 0)
                     if (idx >= 0) {
-                        val buf = enc.getOutputBuffer(idx)
+                        val buf = enc!!.getOutputBuffer(idx)
                         if (buf != null && info.size > 0) {
-                            if (!started) { track = mux.addTrack(enc.outputFormat); mux.start(); started = true }
-                            mux.writeSampleData(track, buf, info)
+                            if (!started) { track = mux!!.addTrack(enc!!.outputFormat); mux!!.start(); started = true }
+                            mux!!.writeSampleData(track, buf, info)
                         }
-                        enc.releaseOutputBuffer(idx, false)
+                        enc!!.releaseOutputBuffer(idx, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
                     } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        if (!started) { track = mux.addTrack(enc.outputFormat); mux.start(); started = true }
+                        if (!started) { track = mux!!.addTrack(enc!!.outputFormat); mux!!.start(); started = true }
                     } else break
                 }
             }
@@ -118,7 +118,6 @@ object VideoGenerator {
                 scaled.getPixels(pixels, 0, w, 0, 0, w, h)
                 scaled.recycle()
 
-                // конвертация RGB -> YUV420Planar
                 val yArr = ByteArray(w * h)
                 val uArr = ByteArray((w / 2) * (h / 2))
                 val vArr = ByteArray((w / 2) * (h / 2))
@@ -136,129 +135,7 @@ object VideoGenerator {
                 }
 
                 repeat(durationPerImage * fps) {
-                    val inIdx = enc.dequeueInputBuffer(10_000)
+                    val inIdx = enc!!.dequeueInputBuffer(10_000)
                     if (inIdx < 0) return@repeat
-                    val img = enc.getInputImage(inIdx)
-                    if (img == null) { enc.queueInputBuffer(inIdx, 0, 0, pts, 0); pts += frameDurUs; return@repeat }
-                    val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
-                    val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
-                    val yRow = yP.rowStride; val yPix = yP.pixelStride
-                    val uRow = uP.rowStride; val uPix = uP.pixelStride
-                    val vRow = vP.rowStride; val vPix = vP.pixelStride
-                    yB.clear(); uB.clear(); vB.clear()
-                    for (r in 0 until h) for (c in 0 until w) yB.put(r * yRow + c * yPix, yArr[r * w + c])
-                    for (r in 0 until h / 2) for (c in 0 until w / 2) uB.put(r * uRow + c * uPix, uArr[r * (w / 2) + c])
-                    for (r in 0 until h / 2) for (c in 0 until w / 2) vB.put(r * vRow + c * vPix, vArr[r * (w / 2) + c])
-                    val size = yRow * h + uRow * (h / 2) + vRow * (h / 2)
-                    enc.queueInputBuffer(inIdx, 0, size, pts, 0)
-                    pts += frameDurUs
-                    drain(false)
-                }
-            }
-
-            val inIdx = enc.dequeueInputBuffer(10_000)
-            if (inIdx >= 0) enc.queueInputBuffer(inIdx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            drain(true)
-
-            enc.stop(); enc.release(); enc = null
-            if (started) mux.stop()
-            mux.release(); mux = null
-            null
-        } catch (e: Exception) {
-            try { enc?.stop() } catch (_: Exception) {}
-            try { enc?.release() } catch (_: Exception) {}
-            try { mux?.release() } catch (_: Exception) {}
-            e.message ?: e.javaClass.simpleName
-        }
-    }
-}
-
-class MainActivity : ComponentActivity() {
-    @OptIn(ExperimentalPermissionsApi::class)
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { AppContent(this) } } }
-    }
-}
-
-@OptIn(ExperimentalPermissionsApi::class, ExperimentalMaterial3Api::class)
-@Composable
-fun AppContent(context: Context) {
-    val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-        listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-    else listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-
-    val ps = rememberMultiplePermissionsState(permissions = permissions)
-    var images by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var selectedItems by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    var isGenerating by remember { mutableStateOf(false) }
-    var asked by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        if (!ps.allPermissionsGranted && !asked) { asked = true; ps.launchMultiplePermissionRequest() }
-    }
-    LaunchedEffect(ps.allPermissionsGranted) {
-        if (ps.allPermissionsGranted) images = GalleryHelper.getImages(context, 200)
-    }
-
-    Scaffold(
-        topBar = { TopAppBar(title = { Text("VideoGen 🎬") }) },
-        floatingActionButton = {
-            if (selectedItems.isNotEmpty() && !isGenerating) FloatingActionButton(onClick = {
-                val sel = images.filter { it.id in selectedItems }
-                if (sel.isEmpty()) return@FloatingActionButton
-                isGenerating = true
-                Thread {
-                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "VideoGen")
-                    dir.mkdirs()
-                    val out = File(dir, "video_${System.currentTimeMillis()}.mp4")
-                    val err = VideoGenerator.createSlideshow(context, sel.map { it.uri }, 3, out.absolutePath)
-                    Handler(Looper.getMainLooper()).post {
-                        isGenerating = false
-                        val msg = if (err == null) "✅ Готово! Размер: ${out.length() / 1024} КБ" else "❌ $err"
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                    }
-                }.start()
-            }) { Icon(Icons.Default.PlayArrow, "Создать") }
-        }
-    ) { p ->
-        Column(Modifier.padding(p)) {
-            if (isGenerating) {
-                LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
-                Text("⏳ Генерация...", Modifier.padding(8.dp))
-            }
-            if (!ps.allPermissionsGranted) {
-                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
-                    Text("📸 Нужен доступ к фото", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(24.dp))
-                    Button({ ps.launchMultiplePermissionRequest() }) { Text("Разрешить доступ") }
-                    Spacer(Modifier.height(12.dp))
-                    TextButton({
-                        val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                        i.data = Uri.fromParts("package", context.packageName, null)
-                        context.startActivity(i)
-                    }) { Text("Открыть настройки") }
-                }
-            } else if (images.isEmpty()) {
-                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
-                    Text("😕 Фото не найдены", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(24.dp))
-                    Button({ images = GalleryHelper.getImages(context, 200) }) { Text("Обновить") }
-                }
-            } else {
-                Text("Выбрано: ${selectedItems.size}", Modifier.padding(8.dp))
-                LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(), contentPadding = PaddingValues(4.dp)) {
-                    items(images) { item ->
-                        Card(Modifier.padding(4.dp), onClick = {
-                            selectedItems = if (item.id in selectedItems) selectedItems - item.id else selectedItems + item.id
-                        }, colors = CardDefaults.cardColors(
-                            containerColor = if (item.id in selectedItems) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surface)) {
-                            AsyncImage(item.uri, item.displayName, Modifier.size(120.dp), contentScale = ContentScale.Crop)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+                    val img = enc!!.getInputImage(inIdx)
+                    if (img == null) { enc!!.queueInputBuffer(inIdx, 0, 0, pts, 0); pts += frameDur
