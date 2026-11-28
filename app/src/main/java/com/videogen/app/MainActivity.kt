@@ -74,44 +74,27 @@ object VideoGenerator {
     fun createSlideshow(
         context: Context, imageUris: List<Uri>, durationPerImage: Int = 3, outputPath: String
     ): String? {
-        var enc: MediaCodec? = null
-        var mux: MediaMuxer? = null
         return try {
-            val w = 720; val h = 1280; val fps = 10
+            val w = 720
+            val h = 1280
+            val fps = 10
             val frameDurUs = 1_000_000L / fps
 
-            mux = MediaMuxer(outputPath, MediaFormat.MIMETYPE_VIDEO_AVC.let { 
-                MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            })
-            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
-            enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            enc.start()
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
 
-            val info = MediaCodec.BufferInfo()
-            var track = -1; var started = false; var pts = 0L
-
-            fun drain(eos: Boolean) {
-                while (true) {
-                    val idx = enc.dequeueOutputBuffer(info, if (eos) 10_000 else 0)
-                    if (idx >= 0) {
-                        val buf = enc.getOutputBuffer(idx)
-                        if (buf != null && info.size > 0) {
-                            if (!started) { track = mux.addTrack(enc.outputFormat); mux.start(); started = true }
-                            mux.writeSampleData(track, buf, info)
-                        }
-                        enc.releaseOutputBuffer(idx, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
-                    } else if (idx == MediaFormat.INFO_OUTPUT_FORMAT_CHANGED) {
-                        if (!started) { track = mux.addTrack(enc.outputFormat); mux.start(); started = true }
-                    } else break
-                }
-            }
+            val bufferInfo = MediaCodec.BufferInfo()
+            var trackIndex = -1
+            var muxerStarted = false
+            var pts = 0L
 
             val pixels = IntArray(w * h)
             for (uri in imageUris) {
@@ -121,67 +104,99 @@ object VideoGenerator {
                 scaled.getPixels(pixels, 0, w, 0, 0, w, h)
                 scaled.recycle()
 
-                // Правильная конвертация RGB → YUV420Planar (I420) по BT.601
                 val ySize = w * h
                 val uvSize = (w / 2) * (h / 2)
                 val yuv = ByteArray(ySize + 2 * uvSize)
-                
+
                 for (y in 0 until h) {
                     for (x in 0 until w) {
                         val pixel = pixels[y * w + x]
                         val r = (pixel shr 16) and 0xFF
                         val g = (pixel shr 8) and 0xFF
                         val b = pixel and 0xFF
-                        
-                        // BT.601 формулы
                         val yy = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
                         yuv[y * w + x] = yy.coerceIn(16, 235).toByte()
                     }
                 }
-                
+
                 for (y in 0 until h / 2) {
                     for (x in 0 until w / 2) {
                         val pixel = pixels[(y * 2) * w + (x * 2)]
                         val r = (pixel shr 16) and 0xFF
                         val g = (pixel shr 8) and 0xFF
                         val b = pixel and 0xFF
-                        
                         val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
                         val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                        
                         yuv[ySize + y * (w / 2) + x] = u.coerceIn(16, 240).toByte()
                         yuv[ySize + uvSize + y * (w / 2) + x] = v.coerceIn(16, 240).toByte()
                     }
                 }
 
                 repeat(durationPerImage * fps) {
-                    val inIdx = enc.dequeueInputBuffer(10_000)
+                    val inIdx = encoder.dequeueInputBuffer(10_000)
                     if (inIdx < 0) return@repeat
-                    val buf = enc.getInputBuffer(inIdx)
+                    val buf = encoder.getInputBuffer(inIdx)
                     if (buf != null) {
                         buf.clear()
                         buf.put(yuv)
-                        enc.queueInputBuffer(inIdx, 0, yuv.size, pts, 0)
+                        encoder.queueInputBuffer(inIdx, 0, yuv.size, pts, 0)
                     } else {
-                        enc.queueInputBuffer(inIdx, 0, 0, pts, 0)
+                        encoder.queueInputBuffer(inIdx, 0, 0, pts, 0)
                     }
                     pts += frameDurUs
-                    drain(false)
+
+                    while (true) {
+                        val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 0)
+                        if (outIdx >= 0) {
+                            val outBuf = encoder.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufferInfo.size > 0) {
+                                if (!muxerStarted) {
+                                    trackIndex = muxer.addTrack(encoder.outputFormat)
+                                    muxer.start()
+                                    muxerStarted = true
+                                }
+                                muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                            }
+                            encoder.releaseOutputBuffer(outIdx, false)
+                            if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                        } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            if (!muxerStarted) {
+                                trackIndex = muxer.addTrack(encoder.outputFormat)
+                                muxer.start()
+                                muxerStarted = true
+                            }
+                        } else break
+                    }
                 }
             }
 
-            val inIdx = enc.dequeueInputBuffer(10_000)
-            if (inIdx >= 0) enc.queueInputBuffer(inIdx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            drain(true)
+            val inIdx = encoder.dequeueInputBuffer(10_000)
+            if (inIdx >= 0) encoder.queueInputBuffer(inIdx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
 
-            enc.stop(); enc.release(); enc = null
-            if (started) mux.stop()
-            mux.release(); mux = null
+            while (true) {
+                val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
+                if (outIdx >= 0) {
+                    val outBuf = encoder.getOutputBuffer(outIdx)
+                    if (outBuf != null && bufferInfo.size > 0 && muxerStarted) {
+                        muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                    }
+                    encoder.releaseOutputBuffer(outIdx, false)
+                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (!muxerStarted) {
+                        trackIndex = muxer.addTrack(encoder.outputFormat)
+                        muxer.start()
+                        muxerStarted = true
+                    }
+                } else break
+            }
+
+            encoder.stop()
+            encoder.release()
+            if (muxerStarted) muxer.stop()
+            muxer.release()
             null
         } catch (e: Exception) {
-            try { enc?.stop() } catch (_: Exception) {}
-            try { enc?.release() } catch (_: Exception) {}
-            try { mux?.release() } catch (_: Exception) {}
             e.message ?: e.javaClass.simpleName
         }
     }
@@ -191,7 +206,13 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalPermissionsApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { AppContent(this) } } }
+        setContent {
+            MaterialTheme {
+                Surface(Modifier.fillMaxSize()) {
+                    AppContent(this)
+                }
+            }
+        }
     }
 }
 
@@ -209,66 +230,99 @@ fun AppContent(context: Context) {
     var asked by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        if (!ps.allPermissionsGranted && !asked) { asked = true; ps.launchMultiplePermissionRequest() }
+        if (!ps.allPermissionsGranted && !asked) {
+            asked = true
+            ps.launchMultiplePermissionRequest()
+        }
     }
+
     LaunchedEffect(ps.allPermissionsGranted) {
-        if (ps.allPermissionsGranted) images = GalleryHelper.getImages(context, 200)
+        if (ps.allPermissionsGranted) {
+            images = GalleryHelper.getImages(context, 200)
+        }
     }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("VideoGen 🎬") }) },
         floatingActionButton = {
-            if (selectedItems.isNotEmpty() && !isGenerating) FloatingActionButton(onClick = {
-                val sel = images.filter { it.id in selectedItems }
-                if (sel.isEmpty()) return@FloatingActionButton
-                isGenerating = true
-                Thread {
-                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "VideoGen")
-                    dir.mkdirs()
-                    val out = File(dir, "video_${System.currentTimeMillis()}.mp4")
-                    val err = VideoGenerator.createSlideshow(context, sel.map { it.uri }, 3, out.absolutePath)
-                    Handler(Looper.getMainLooper()).post {
-                        isGenerating = false
-                        val msg = if (err == null) "✅ Готово! Размер: ${out.length() / 1024} КБ" else "❌ $err"
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                    }
-                }.start()
-            }) { Icon(Icons.Default.PlayArrow, "Создать") }
+            if (selectedItems.isNotEmpty() && !isGenerating) {
+                FloatingActionButton(onClick = {
+                    val sel = images.filter { it.id in selectedItems }
+                    if (sel.isEmpty()) return@FloatingActionButton
+                    isGenerating = true
+                    Thread {
+                        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "VideoGen")
+                        dir.mkdirs()
+                        val out = File(dir, "video_${System.currentTimeMillis()}.mp4")
+                        val err = VideoGenerator.createSlideshow(context, sel.map { it.uri }, 3, out.absolutePath)
+                        Handler(Looper.getMainLooper()).post {
+                            isGenerating = false
+                            val msg = if (err == null) "✅ Готово! Размер: ${out.length() / 1024} КБ" else "❌ $err"
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }.start()
+                }) {
+                    Icon(Icons.Default.PlayArrow, "Создать")
+                }
+            }
         }
-    ) { p ->
-        Column(Modifier.padding(p)) {
+    ) { padding ->
+        Column(Modifier.padding(padding)) {
             if (isGenerating) {
                 LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
                 Text("⏳ Генерация...", Modifier.padding(8.dp))
             }
+
             if (!ps.allPermissionsGranted) {
-                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
                     Text("📸 Нужен доступ к фото", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
-                    Button({ ps.launchMultiplePermissionRequest() }) { Text("Разрешить доступ") }
+                    Button(onClick = { ps.launchMultiplePermissionRequest() }) { Text("Разрешить доступ") }
                     Spacer(Modifier.height(12.dp))
-                    TextButton({
+                    TextButton(onClick = {
                         val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                         i.data = Uri.fromParts("package", context.packageName, null)
                         context.startActivity(i)
                     }) { Text("Открыть настройки") }
                 }
             } else if (images.isEmpty()) {
-                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
                     Text("😕 Фото не найдены", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
-                    Button({ images = GalleryHelper.getImages(context, 200) }) { Text("Обновить") }
+                    Button(onClick = { images = GalleryHelper.getImages(context, 200) }) { Text("Обновить") }
                 }
             } else {
                 Text("Выбрано: ${selectedItems.size}", Modifier.padding(8.dp))
-                LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(), contentPadding = PaddingValues(4.dp)) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(4.dp)
+                ) {
                     items(images) { item ->
-                        Card(Modifier.padding(4.dp), onClick = {
-                            selectedItems = if (item.id in selectedItems) selectedItems - item.id else selectedItems + item.id
-                        }, colors = CardDefaults.cardColors(
-                            containerColor = if (item.id in selectedItems) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surface)) {
-                            AsyncImage(item.uri, item.displayName, Modifier.size(120.dp), contentScale = ContentScale.Crop)
+                        Card(
+                            modifier = Modifier.padding(4.dp),
+                            onClick = {
+                                selectedItems = if (item.id in selectedItems) selectedItems - item.id else selectedItems + item.id
+                            },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (item.id in selectedItems) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surface
+                            )
+                        ) {
+                            AsyncImage(
+                                model = item.uri,
+                                contentDescription = item.displayName,
+                                modifier = Modifier.size(120.dp),
+                                contentScale = ContentScale.Crop
+                            )
                         }
                     }
                 }
