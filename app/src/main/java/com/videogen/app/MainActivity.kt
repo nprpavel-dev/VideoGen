@@ -4,9 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -35,7 +33,6 @@ import coil.compose.AsyncImage
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import java.io.File
-import java.nio.ByteBuffer
 
 data class MediaItem(
     val id: Long,
@@ -105,10 +102,6 @@ object VideoGenerator {
             var trackIndex = -1
             var presentationTimeUs = 0L
             val frameDurationUs = 1000000L / fps
-
-            val paint = Paint()
-            paint.color = Color.BLACK
-            paint.style = Paint.Style.FILL
 
             for (imageUri in imageUris) {
                 val bitmap = BitmapFactory.decodeStream(
@@ -191,7 +184,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalPermissionsApi::class)
+@OptIn(ExperimentalPermissionsApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AppContent(context: Context) {
     val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -244,7 +237,10 @@ fun AppContent(context: Context) {
     ) { padding ->
         Column(modifier = Modifier.padding(padding)) {
             if (isGenerating) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(
+                    progress = { 0.5f },
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Text("⏳ Генерация...", modifier = Modifier.padding(8.dp))
             }
             Text("Выбрано: ${selectedItems.size}", modifier = Modifier.padding(8.dp))
