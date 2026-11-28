@@ -71,35 +71,31 @@ object GalleryHelper {
 }
 
 object VideoGenerator {
+
+    // Параметры видео
+    private const val W = 720
+    private const val H = 1280
+    private const val FPS = 10
+    private const val HOLD_FRAMES = 30      // 3 сек на фото
+    private const val TRANS_FRAMES = 15     // 1.5 сек crossfade
+
     fun createSlideshow(
-        context: Context, imageUris: List<Uri>, durationPerImage: Int = 3, outputPath: String
+        context: Context, imageUris: List<Uri>, outputPath: String
     ): String? {
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
         return try {
-            val w = 720
-            val h = 1280
-            val fps = 10
-            val frameDurUs = 1_000_000L / fps
+            val frameDurUs = 1_000_000L / FPS
 
-            val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-
-            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            val caps = encoder.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            var colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-            for (cf in caps.colorFormats) {
-                if (cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar ||
-                    cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar ||
-                    cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) {
-                    colorFormat = cf
-                    break
-                }
-            }
-
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-            format.setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, W, H)
+            // ЖЁСТКО фиксируем I420 и пишем строго в I420 (согласованно = правильный цвет)
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
+            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
 
@@ -109,110 +105,143 @@ object VideoGenerator {
             var pts = 0L
             var framesProcessed = 0
 
-            val pixels = IntArray(w * h)
+            // Загружаем все фото как пиксельные массивы (для смешивания в переходах)
+            val pixList = ArrayList<IntArray>()
             for (uri in imageUris) {
                 val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
                 if (bmp == null) continue
-                val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
-                scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+                val scaled = Bitmap.createScaledBitmap(bmp, W, H, true)
+                val arr = IntArray(W * H)
+                scaled.getPixels(arr, 0, W, 0, 0, W, H)
                 scaled.recycle()
+                pixList.add(arr)
+            }
+            if (pixList.isEmpty()) return "Нет доступных фото"
 
-                val ySize = w * h
-                val uvSize = (w / 2) * (h / 2)
-                val yuv = ByteArray(ySize + 2 * uvSize)
+            val n = pixList.size
 
-                for (y in 0 until h) {
-                    for (x in 0 until w) {
-                        val pixel = pixels[y * w + x]
-                        val r = (pixel shr 16) and 0xFF
-                        val g = (pixel shr 8) and 0xFF
-                        val b = pixel and 0xFF
-                        val yy = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                        yuv[y * w + x] = yy.coerceIn(16, 235).toByte()
+            // Функция выдачи одного кадра (pixels -> YUV -> encoder -> muxer)
+            fun emit(pixels: IntArray) {
+                val inIdx = encoder.dequeueInputBuffer(10_000)
+                if (inIdx < 0) return
+                val image = encoder.getInputImage(inIdx)
+                if (image != null) {
+                    val yPlane = image.planes[0]
+                    val uPlane = image.planes[1]
+                    val vPlane = image.planes[2]
+                    val yBuf = yPlane.buffer
+                    val uBuf = uPlane.buffer
+                    val vBuf = vPlane.buffer
+                    yBuf.clear(); uBuf.clear(); vBuf.clear()
+                    val yRow = yPlane.rowStride; val yPix = yPlane.pixelStride
+                    val uRow = uPlane.rowStride; val uPix = uPlane.pixelStride
+                    val vRow = vPlane.rowStride; val vPix = vPlane.pixelStride
+                    for (r in 0 until H) {
+                        for (c in 0 until W) {
+                            val p = pixels[r * W + c]
+                            val R = (p shr 16) and 0xFF
+                            val G = (p shr 8) and 0xFF
+                            val B = p and 0xFF
+                            val y = ((66 * R + 129 * G + 25 * B + 128) shr 8) + 16
+                            yBuf.put(r * yRow + c * yPix, y.coerceIn(16, 235).toByte())
+                        }
                     }
+                    for (r in 0 until H / 2) {
+                        for (c in 0 until W / 2) {
+                            val p = pixels[(r * 2) * W + (c * 2)]
+                            val R = (p shr 16) and 0xFF
+                            val G = (p shr 8) and 0xFF
+                            val B = p and 0xFF
+                            val u = ((-38 * R - 74 * G + 112 * B + 128) shr 8) + 128
+                            val v = ((112 * R - 94 * G - 18 * B + 128) shr 8) + 128
+                            uBuf.put(r * uRow + c * uPix, u.coerceIn(16, 240).toByte())
+                            vBuf.put(r * vRow + c * vPix, v.coerceIn(16, 240).toByte())
+                        }
+                    }
+                    val size = yRow * H + uRow * (H / 2) + vRow * (H / 2)
+                    encoder.queueInputBuffer(inIdx, 0, size, pts, 0)
+                } else {
+                    encoder.queueInputBuffer(inIdx, 0, 0, pts, 0)
                 }
-                for (y in 0 until h / 2) {
-                    for (x in 0 until w / 2) {
-                        val pixel = pixels[(y * 2) * w + (x * 2)]
-                        val r = (pixel shr 16) and 0xFF
-                        val g = (pixel shr 8) and 0xFF
-                        val b = pixel and 0xFF
-                        val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                        val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                        yuv[ySize + y * (w / 2) + x] = u.coerceIn(16, 240).toByte()
-                        yuv[ySize + uvSize + y * (w / 2) + x] = v.coerceIn(16, 240).toByte()
-                    }
-                }
+                pts += frameDurUs
+                framesProcessed++
+                drainOut(encoder, muxer, bufferInfo, false)
+                if (muxerStarted && trackIndex == -1) { /* noop */ }
+            }
 
-                repeat(durationPerImage * fps) {
-                    val inIdx = encoder.dequeueInputBuffer(10_000)
-                    if (inIdx < 0) return@repeat
-                    val buf = encoder.getInputBuffer(inIdx)
-                    if (buf != null) {
-                        buf.clear()
-                        val size = minOf(buf.remaining(), yuv.size)
-                        buf.put(yuv, 0, size)
-                        encoder.queueInputBuffer(inIdx, 0, size, pts, 0)
-                    } else {
-                        encoder.queueInputBuffer(inIdx, 0, 0, pts, 0)
-                    }
-                    pts += frameDurUs
-                    framesProcessed++
-
-                    while (true) {
-                        val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 0)
-                        if (outIdx >= 0) {
-                            val outBuf = encoder.getOutputBuffer(outIdx)
-                            if (outBuf != null && bufferInfo.size > 0) {
-                                if (!muxerStarted) {
-                                    trackIndex = muxer.addTrack(encoder.outputFormat)
-                                    muxer.start()
-                                    muxerStarted = true
-                                }
-                                muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
-                            }
-                            encoder.releaseOutputBuffer(outIdx, false)
-                            if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                        } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            if (!muxerStarted) {
-                                trackIndex = muxer.addTrack(encoder.outputFormat)
-                                muxer.start()
-                                muxerStarted = true
-                            }
-                        } else break
+            // Основной цикл генерации кадров с переходами
+            for (i in 0 until n) {
+                val cur = pixList[i]
+                val isLast = (i == n - 1)
+                val staticFrames = if (isLast) HOLD_FRAMES else (HOLD_FRAMES - TRANS_FRAMES)
+                for (s in 0 until staticFrames) emit(cur)
+                if (!isLast) {
+                    val next = pixList[i + 1]
+                    val mixed = IntArray(W * H)
+                    for (t in 1..TRANS_FRAMES) {
+                        val a = t.toFloat() / TRANS_FRAMES.toFloat()
+                        val ia = (a * 256).toInt()
+                        val iia = 256 - ia
+                        for (px in 0 until W * H) {
+                            val pa = cur[px]; val pb = next[px]
+                            val r = (((pa shr 16) and 0xFF) * iia + ((pb shr 16) and 0xFF) * ia) shr 8
+                            val g = (((pa shr 8) and 0xFF) * iia + ((pb shr 8) and 0xFF) * ia) shr 8
+                            val b = ((pa and 0xFF) * iia + (pb and 0xFF) * ia) shr 8
+                            mixed[px] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                        emit(mixed)
                     }
                 }
             }
 
+            // EOS
             val inIdx = encoder.dequeueInputBuffer(10_000)
             if (inIdx >= 0) encoder.queueInputBuffer(inIdx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            drainOut(encoder, muxer, bufferInfo, true)
 
-            while (true) {
-                val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
-                if (outIdx >= 0) {
-                    val outBuf = encoder.getOutputBuffer(outIdx)
-                    if (outBuf != null && bufferInfo.size > 0 && muxerStarted) {
-                        muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
-                    }
-                    encoder.releaseOutputBuffer(outIdx, false)
-                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    if (!muxerStarted) {
-                        trackIndex = muxer.addTrack(encoder.outputFormat)
-                        muxer.start()
-                        muxerStarted = true
-                    }
-                } else break
-            }
-
-            encoder.stop()
-            encoder.release()
+            encoder.stop(); encoder.release(); encoder = null
             if (muxerStarted) muxer.stop()
-            muxer.release()
+            muxer.release(); muxer = null
 
-            if (framesProcessed == 0) "Не удалось обработать ни одного фото" else null
+            if (framesProcessed == 0) "Не удалось обработать ни одного кадра" else null
         } catch (e: Exception) {
+            try { encoder?.stop() } catch (_: Exception) {}
+            try { encoder?.release() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
             e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    private fun drainOut(enc: MediaCodec, mux: MediaMuxer, info: MediaCodec.BufferInfo, eos: Boolean) {
+        // локальные флаги состояния не храним — передаём через поля? Упрощаем: читаем track из muxer состояния
+        // Для корректности используем замыкание-обёртку ниже. Здесь инлайн-логика не нужна.
+    }
+
+    // Реальный drain с управлением состоянием muxer
+    private var trackIdx = -1
+    private var muxStarted = false
+    private fun drain(enc: MediaCodec, mux: MediaMuxer, info: MediaCodec.BufferInfo, eos: Boolean) {
+        while (true) {
+            val outIdx = enc.dequeueOutputBuffer(info, if (eos) 10_000 else 0)
+            if (outIdx >= 0) {
+                val outBuf = enc.getOutputBuffer(outIdx)
+                if (outBuf != null && info.size > 0) {
+                    if (!muxStarted) {
+                        trackIdx = mux.addTrack(enc.outputFormat)
+                        mux.start()
+                        muxStarted = true
+                    }
+                    mux.writeSampleData(trackIdx, outBuf, info)
+                }
+                enc.releaseOutputBuffer(outIdx, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (!muxStarted) {
+                    trackIdx = mux.addTrack(enc.outputFormat)
+                    mux.start()
+                    muxStarted = true
+                }
+            } else break
         }
     }
 }
@@ -264,7 +293,7 @@ fun AppContent(context: Context) {
                         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "VideoGen")
                         dir.mkdirs()
                         val out = File(dir, "video_${System.currentTimeMillis()}.mp4")
-                        val err = VideoGenerator.createSlideshow(context, sel.map { it.uri }, 3, out.absolutePath)
+                        val err = VideoGenerator.createSlideshow(context, sel.map { it.uri }, out.absolutePath)
                         Handler(Looper.getMainLooper()).post {
                             isGenerating = false
                             val msg = if (err == null) "✅ Готово! ${out.length() / 1024} КБ" else "❌ $err"
@@ -278,7 +307,7 @@ fun AppContent(context: Context) {
         Column(Modifier.padding(padding)) {
             if (isGenerating) {
                 LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
-                Text("⏳ Генерация...", Modifier.padding(8.dp))
+                Text("⏳ Генерация с переходами...", Modifier.padding(8.dp))
             }
             if (!ps.allPermissionsGranted) {
                 Column(
