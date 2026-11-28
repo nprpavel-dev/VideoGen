@@ -2,6 +2,7 @@ package com.videogen.app
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -15,6 +16,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,8 +28,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
@@ -84,7 +88,6 @@ object VideoGenerator {
             val width = 1080
             val height = 1920
             val fps = 30
-            val frameCount = imageUris.size * durationPerImage * fps
 
             val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
@@ -118,9 +121,7 @@ object VideoGenerator {
 
                     val inputBufferIndex = encoder.dequeueInputBuffer(10000)
                     if (inputBufferIndex >= 0) {
-                        encoder.queueInputBuffer(
-                            inputBufferIndex, 0, 0, presentationTimeUs, 0
-                        )
+                        encoder.queueInputBuffer(inputBufferIndex, 0, 0, presentationTimeUs, 0)
                     }
 
                     var outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
@@ -197,7 +198,17 @@ fun AppContent(context: Context) {
     var images by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var selectedItems by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var isGenerating by remember { mutableStateOf(false) }
+    var permissionAsked by remember { mutableStateOf(false) }
 
+    // Автозапрос разрешений при старте
+    LaunchedEffect(Unit) {
+        if (!permissionsState.allPermissionsGranted && !permissionAsked) {
+            permissionAsked = true
+            permissionsState.launchMultiplePermissionRequest()
+        }
+    }
+
+    // Загрузка фото когда разрешение получено
     LaunchedEffect(permissionsState.allPermissionsGranted) {
         if (permissionsState.allPermissionsGranted) {
             images = GalleryHelper.getImages(context, limit = 200)
@@ -225,7 +236,7 @@ fun AppContent(context: Context) {
                         Handler(Looper.getMainLooper()).post {
                             isGenerating = false
                             Toast.makeText(context,
-                                if (success) "✅ Видео сохранено!" else "❌ Ошибка",
+                                if (success) "✅ Видео сохранено в Movies/VideoGen" else "❌ Ошибка генерации",
                                 Toast.LENGTH_LONG).show()
                         }
                     }.start()
@@ -237,37 +248,96 @@ fun AppContent(context: Context) {
     ) { padding ->
         Column(modifier = Modifier.padding(padding)) {
             if (isGenerating) {
-                LinearProgressIndicator(
-                    progress = { 0.5f },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
                 Text("⏳ Генерация...", modifier = Modifier.padding(8.dp))
             }
-            Text("Выбрано: ${selectedItems.size}", modifier = Modifier.padding(8.dp))
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(4.dp)
-            ) {
-                items(images) { item ->
-                    Card(
-                        modifier = Modifier.padding(4.dp),
-                        onClick = {
-                            selectedItems = if (item.id in selectedItems)
-                                selectedItems - item.id else selectedItems + item.id
-                        },
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (item.id in selectedItems)
-                                MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surface
-                        )
-                    ) {
-                        AsyncImage(
-                            model = item.uri,
-                            contentDescription = item.displayName,
-                            modifier = Modifier.size(120.dp),
-                            contentScale = ContentScale.Crop
-                        )
+
+            if (!permissionsState.allPermissionsGranted) {
+                // Экран запроса разрешения
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        "📸 Нужен доступ к фото",
+                        style = MaterialTheme.typography.headlineSmall,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Приложение должно читать твои фотографии, чтобы создавать из них видео.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(24.dp))
+                    Button(onClick = {
+                        permissionsState.launchMultiplePermissionRequest()
+                    }) {
+                        Text("Разрешить доступ")
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    TextButton(onClick = {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                        intent.data = Uri.fromParts("package", context.packageName, null)
+                        context.startActivity(intent)
+                    }) {
+                        Text("Открыть настройки приложения")
+                    }
+                }
+            } else if (images.isEmpty()) {
+                // Разрешение есть, но фото нет
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        "😕 Фотографии не найдены",
+                        style = MaterialTheme.typography.headlineSmall,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "В галерее пусто или нет изображений. Загрузи фото на телефон и перезапусти приложение.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(24.dp))
+                    Button(onClick = {
+                        images = GalleryHelper.getImages(context, limit = 200)
+                    }) {
+                        Text("Обновить")
+                    }
+                }
+            } else {
+                // Основной экран с сеткой
+                Text("Выбрано: ${selectedItems.size}", modifier = Modifier.padding(8.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(4.dp)
+                ) {
+                    items(images) { item ->
+                        Card(
+                            modifier = Modifier.padding(4.dp),
+                            onClick = {
+                                selectedItems = if (item.id in selectedItems)
+                                    selectedItems - item.id else selectedItems + item.id
+                            },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (item.id in selectedItems)
+                                    MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surface
+                            )
+                        ) {
+                            AsyncImage(
+                                model = item.uri,
+                                contentDescription = item.displayName,
+                                modifier = Modifier.size(120.dp),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
                     }
                 }
             }
