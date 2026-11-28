@@ -36,11 +36,8 @@ import coil.compose.AsyncImage
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import java.io.File
-import java.nio.ByteBuffer
 
-data class MediaItem(
-    val id: Long, val uri: Uri, val displayName: String, val mimeType: String
-)
+data class MediaItem(val id: Long, val uri: Uri, val displayName: String, val mimeType: String)
 
 object GalleryHelper {
     fun getImages(context: Context, limit: Int = 100): List<MediaItem> {
@@ -60,9 +57,12 @@ object GalleryHelper {
             var count = 0
             while (cursor.moveToNext() && count < limit) {
                 val id = cursor.getLong(idCol)
-                items.add(MediaItem(id,
+                items.add(MediaItem(
+                    id,
                     android.content.ContentUris.withAppendedId(collection, id),
-                    cursor.getString(nameCol) ?: "", cursor.getString(mimeCol) ?: ""))
+                    cursor.getString(nameCol) ?: "",
+                    cursor.getString(mimeCol) ?: ""
+                ))
                 count++
             }
         }
@@ -82,12 +82,25 @@ object VideoGenerator {
 
             val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
+
+            // Выбираем поддерживаемый формат цвета
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val caps = encoder.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            var colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+            for (cf in caps.colorFormats) {
+                if (cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar ||
+                    cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar ||
+                    cf == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) {
+                    colorFormat = cf
+                    break
+                }
+            }
+
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
             format.setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
             format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
-            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
 
@@ -95,6 +108,7 @@ object VideoGenerator {
             var trackIndex = -1
             var muxerStarted = false
             var pts = 0L
+            var framesProcessed = 0
 
             val pixels = IntArray(w * h)
             for (uri in imageUris) {
@@ -118,7 +132,6 @@ object VideoGenerator {
                         yuv[y * w + x] = yy.coerceIn(16, 235).toByte()
                     }
                 }
-
                 for (y in 0 until h / 2) {
                     for (x in 0 until w / 2) {
                         val pixel = pixels[(y * 2) * w + (x * 2)]
@@ -138,12 +151,14 @@ object VideoGenerator {
                     val buf = encoder.getInputBuffer(inIdx)
                     if (buf != null) {
                         buf.clear()
-                        buf.put(yuv)
-                        encoder.queueInputBuffer(inIdx, 0, yuv.size, pts, 0)
+                        val size = minOf(buf.remaining(), yuv.size)
+                        buf.put(yuv, 0, size)
+                        encoder.queueInputBuffer(inIdx, 0, size, pts, 0)
                     } else {
                         encoder.queueInputBuffer(inIdx, 0, 0, pts, 0)
                     }
                     pts += frameDurUs
+                    framesProcessed++
 
                     while (true) {
                         val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 0)
@@ -195,7 +210,8 @@ object VideoGenerator {
             encoder.release()
             if (muxerStarted) muxer.stop()
             muxer.release()
-            null
+
+            if (framesProcessed == 0) "Не удалось обработать ни одного фото" else null
         } catch (e: Exception) {
             e.message ?: e.javaClass.simpleName
         }
@@ -208,9 +224,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(Modifier.fillMaxSize()) {
-                    AppContent(this)
-                }
+                Surface(Modifier.fillMaxSize()) { AppContent(this) }
             }
         }
     }
@@ -235,11 +249,8 @@ fun AppContent(context: Context) {
             ps.launchMultiplePermissionRequest()
         }
     }
-
     LaunchedEffect(ps.allPermissionsGranted) {
-        if (ps.allPermissionsGranted) {
-            images = GalleryHelper.getImages(context, 200)
-        }
+        if (ps.allPermissionsGranted) images = GalleryHelper.getImages(context, 200)
     }
 
     Scaffold(
@@ -257,13 +268,11 @@ fun AppContent(context: Context) {
                         val err = VideoGenerator.createSlideshow(context, sel.map { it.uri }, 3, out.absolutePath)
                         Handler(Looper.getMainLooper()).post {
                             isGenerating = false
-                            val msg = if (err == null) "✅ Готово! Размер: ${out.length() / 1024} КБ" else "❌ $err"
+                            val msg = if (err == null) "✅ Готово! ${out.length() / 1024} КБ" else "❌ $err"
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         }
                     }.start()
-                }) {
-                    Icon(Icons.Default.PlayArrow, "Создать")
-                }
+                }) { Icon(Icons.Default.PlayArrow, "Создать") }
             }
         }
     ) { padding ->
@@ -272,13 +281,8 @@ fun AppContent(context: Context) {
                 LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
                 Text("⏳ Генерация...", Modifier.padding(8.dp))
             }
-
             if (!ps.allPermissionsGranted) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
+                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
                     Text("📸 Нужен доступ к фото", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
                     Button(onClick = { ps.launchMultiplePermissionRequest() }) { Text("Разрешить доступ") }
@@ -290,22 +294,14 @@ fun AppContent(context: Context) {
                     }) { Text("Открыть настройки") }
                 }
             } else if (images.isEmpty()) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
+                Column(Modifier.fillMaxSize().padding(24.dp), Alignment.CenterHorizontally, Arrangement.Center) {
                     Text("😕 Фото не найдены", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
                     Button(onClick = { images = GalleryHelper.getImages(context, 200) }) { Text("Обновить") }
                 }
             } else {
                 Text("Выбрано: ${selectedItems.size}", Modifier.padding(8.dp))
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(4.dp)
-                ) {
+                LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(), contentPadding = PaddingValues(4.dp)) {
                     items(images) { item ->
                         Card(
                             modifier = Modifier.padding(4.dp),
