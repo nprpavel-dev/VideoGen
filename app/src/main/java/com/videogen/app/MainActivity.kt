@@ -17,6 +17,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -78,95 +79,105 @@ object GalleryHelper {
 }
 
 object VideoGenerator {
+    /** Возвращает null при успехе, иначе — текст ошибки */
     fun createSlideshow(
         context: Context,
         imageUris: List<Uri>,
         durationPerImage: Int = 3,
         outputPath: String
-    ): Boolean {
+    ): String? {
+        var encoder: MediaCodec? = null
+        var surface: Surface? = null
+        var muxer: MediaMuxer? = null
         return try {
             val width = 1080
             val height = 1920
             val fps = 30
+            val frameDurationMs = 1000L / fps
 
-            val muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val mux = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mux
+
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            format.setInteger(MediaFormat.KEY_BIT_RATE, 4000000)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
             format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
-            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = encoder.createInputSurface()
-            encoder.start()
+            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder = enc
+            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surf = enc.createInputSurface()
+            surface = surf
+            enc.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
             var trackIndex = -1
-            var presentationTimeUs = 0L
-            val frameDurationUs = 1000000L / fps
+            var muxerStarted = false
+
+            fun drain(endOfStream: Boolean) {
+                while (true) {
+                    val idx = enc.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000 else 0)
+                    when {
+                        idx >= 0 -> {
+                            val buf = enc.getOutputBuffer(idx)
+                            if (buf != null && bufferInfo.size > 0) {
+                                if (!muxerStarted) {
+                                    trackIndex = mux.addTrack(enc.outputFormat)
+                                    mux.start()
+                                    muxerStarted = true
+                                }
+                                mux.writeSampleData(trackIndex, buf, bufferInfo)
+                            }
+                            enc.releaseOutputBuffer(idx, false)
+                            if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                        }
+                        idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            if (!muxerStarted) {
+                                trackIndex = mux.addTrack(enc.outputFormat)
+                                mux.start()
+                                muxerStarted = true
+                            }
+                        }
+                        else -> return // TRY_AGAIN_LATER / ERROR
+                    }
+                }
+            }
 
             for (imageUri in imageUris) {
-                val bitmap = BitmapFactory.decodeStream(
-                    context.contentResolver.openInputStream(imageUri)
-                ) ?: continue
+                val bitmap = context.contentResolver.openInputStream(imageUri)
+                    ?.use { BitmapFactory.decodeStream(it) } ?: continue
+                val scaled = Bitmap.createScaledBitmap(bitmap, width, height, true)
 
-                val scaledBitmap = Bitmap.createScaledBitmap(bitmap, width, height, true)
-
-                for (frame in 0 until durationPerImage * fps) {
-                    val canvas = surface.lockCanvas(null)
-                    canvas?.drawColor(Color.BLACK)
-                    canvas?.drawBitmap(scaledBitmap, 0f, 0f, null)
-                    surface.unlockCanvasAndPost(canvas)
-
-                    val inputBufferIndex = encoder.dequeueInputBuffer(10000)
-                    if (inputBufferIndex >= 0) {
-                        encoder.queueInputBuffer(inputBufferIndex, 0, 0, presentationTimeUs, 0)
+                repeat(durationPerImage * fps) {
+                    val canvas = surf.lockCanvas(null)
+                    if (canvas != null) {
+                        canvas.drawColor(Color.BLACK)
+                        canvas.drawBitmap(scaled, 0f, 0f, null)
+                        surf.unlockCanvasAndPost(canvas)
                     }
-
-                    var outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-                    while (outputBufferIndex >= 0) {
-                        val outputBuffer = encoder.getOutputBuffer(outputBufferIndex)
-                        if (outputBuffer != null && bufferInfo.size > 0) {
-                            if (trackIndex == -1) {
-                                trackIndex = muxer.addTrack(encoder.outputFormat)
-                                muxer.start()
-                            }
-                            bufferInfo.presentationTimeUs = presentationTimeUs
-                            muxer.writeSampleData(trackIndex, outputBuffer, bufferInfo)
-                        }
-                        encoder.releaseOutputBuffer(outputBufferIndex, false)
-                        outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-                    }
-
-                    presentationTimeUs += frameDurationUs
+                    drain(false)
+                    Thread.sleep(frameDurationMs) // задаём тайминг кадров (PTS в surface-режиме = реальное время)
                 }
-
-                scaledBitmap.recycle()
+                scaled.recycle()
             }
 
-            val inputBufferIndex = encoder.dequeueInputBuffer(10000)
-            if (inputBufferIndex >= 0) {
-                encoder.queueInputBuffer(inputBufferIndex, 0, 0, presentationTimeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            }
+            enc.signalEndOfInputStream()
+            drain(true)
 
-            var outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-            while (outputBufferIndex >= 0) {
-                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                encoder.releaseOutputBuffer(outputBufferIndex, false)
-                outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 10000)
-            }
-
-            encoder.stop()
-            encoder.release()
-            surface.release()
-            muxer.stop()
-            muxer.release()
-
-            true
+            enc.stop()
+            enc.release()
+            surf.release()
+            if (muxerStarted) mux.stop()
+            mux.release()
+            encoder = null; surface = null; muxer = null
+            null
         } catch (e: Exception) {
-            e.printStackTrace()
-            false
+            try { encoder?.stop() } catch (_: Exception) {}
+            try { encoder?.release() } catch (_: Exception) {}
+            try { surface?.release() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+            e.message ?: e.toString()
         }
     }
 }
@@ -200,7 +211,6 @@ fun AppContent(context: Context) {
     var isGenerating by remember { mutableStateOf(false) }
     var permissionAsked by remember { mutableStateOf(false) }
 
-    // Автозапрос разрешений при старте
     LaunchedEffect(Unit) {
         if (!permissionsState.allPermissionsGranted && !permissionAsked) {
             permissionAsked = true
@@ -208,7 +218,6 @@ fun AppContent(context: Context) {
         }
     }
 
-    // Загрузка фото когда разрешение получено
     LaunchedEffect(permissionsState.allPermissionsGranted) {
         if (permissionsState.allPermissionsGranted) {
             images = GalleryHelper.getImages(context, limit = 200)
@@ -230,14 +239,17 @@ fun AppContent(context: Context) {
                         )
                         outputDir.mkdirs()
                         val outputFile = File(outputDir, "video_${System.currentTimeMillis()}.mp4")
-                        val success = VideoGenerator.createSlideshow(
+                        val err = VideoGenerator.createSlideshow(
                             context, selected.map { it.uri }, 3, outputFile.absolutePath
                         )
                         Handler(Looper.getMainLooper()).post {
                             isGenerating = false
-                            Toast.makeText(context,
-                                if (success) "✅ Видео сохранено в Movies/VideoGen" else "❌ Ошибка генерации",
-                                Toast.LENGTH_LONG).show()
+                            Toast.makeText(
+                                context,
+                                if (err == null) "✅ Видео сохранено в Movies/VideoGen"
+                                else "❌ $err",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                     }.start()
                 }) {
@@ -249,69 +261,38 @@ fun AppContent(context: Context) {
         Column(modifier = Modifier.padding(padding)) {
             if (isGenerating) {
                 LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
-                Text("⏳ Генерация...", modifier = Modifier.padding(8.dp))
+                Text("⏳ Генерация... это займёт ~${selectedItems.size * 3} сек", modifier = Modifier.padding(8.dp))
             }
 
             if (!permissionsState.allPermissionsGranted) {
-                // Экран запроса разрешения
                 Column(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Text(
-                        "📸 Нужен доступ к фото",
-                        style = MaterialTheme.typography.headlineSmall,
-                        textAlign = TextAlign.Center
-                    )
+                    Text("📸 Нужен доступ к фото", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Приложение должно читать твои фотографии, чтобы создавать из них видео.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Center
-                    )
+                    Text("Приложение читает твои фотографии, чтобы создавать из них видео.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
-                    Button(onClick = {
-                        permissionsState.launchMultiplePermissionRequest()
-                    }) {
-                        Text("Разрешить доступ")
-                    }
+                    Button(onClick = { permissionsState.launchMultiplePermissionRequest() }) { Text("Разрешить доступ") }
                     Spacer(Modifier.height(12.dp))
                     TextButton(onClick = {
                         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                         intent.data = Uri.fromParts("package", context.packageName, null)
                         context.startActivity(intent)
-                    }) {
-                        Text("Открыть настройки приложения")
-                    }
+                    }) { Text("Открыть настройки приложения") }
                 }
             } else if (images.isEmpty()) {
-                // Разрешение есть, но фото нет
                 Column(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Text(
-                        "😕 Фотографии не найдены",
-                        style = MaterialTheme.typography.headlineSmall,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "В галерее пусто или нет изображений. Загрузи фото на телефон и перезапусти приложение.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Center
-                    )
+                    Text("😕 Фотографии не найдены", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(24.dp))
-                    Button(onClick = {
-                        images = GalleryHelper.getImages(context, limit = 200)
-                    }) {
-                        Text("Обновить")
-                    }
+                    Button(onClick = { images = GalleryHelper.getImages(context, limit = 200) }) { Text("Обновить") }
                 }
             } else {
-                // Основной экран с сеткой
                 Text("Выбрано: ${selectedItems.size}", modifier = Modifier.padding(8.dp))
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
