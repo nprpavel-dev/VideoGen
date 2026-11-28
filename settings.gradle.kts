@@ -10,9 +10,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven {
-            url = uri("https://github.com/arthenica/ffmpeg-kit/releases/download/maven/")
-        }
+        maven { url = uri("https://github.com/arthenica/ffmpeg-kit/releases/download/maven") }
     }
 }
 
